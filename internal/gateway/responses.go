@@ -366,7 +366,7 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 	if err := decode(body, &q); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
-	r := &Request{Model: q.Model, System: q.Instructions, MaxTokens: q.MaxOutputTokens, Temp: q.Temperature,
+	r := &Request{responsesSearch: true, Model: q.Model, System: q.Instructions, MaxTokens: q.MaxOutputTokens, Temp: q.Temperature,
 		TopP: q.TopP, Stream: q.Stream, Parallel: q.ParallelToolCalls, Fast: q.ServiceTier == "priority" || q.ServiceTier == "ultrafast", Ultrafast: q.ServiceTier == "ultrafast", Tier: q.ServiceTier, CacheKey: q.PromptCacheKey, Include: q.Include,
 		ClientMetadata: sentRaw(q.ClientMetadata), AccessPrograms: q.AccessPrograms}
 	r.Text, r.Format = textFormat(sentRaw(q.Text))
@@ -551,6 +551,9 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 					r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{part}})
 				}
 			case it.Type == "web_search_call" && it.Action != nil && strings.TrimSpace(it.Action.Query) != "":
+				if strings.HasPrefix(it.ID, serverSearchID) {
+					continue // Anthropic ran it; no client call or result to put back
+				}
 				// where a search ran in the turn: magpie's own search round
 				// for a Claude reply is put back (searchRoundsBack), and
 				// otherwise it goes, as before
@@ -2504,7 +2507,7 @@ func (e *responsesEncoder) event(ev Event) {
 		e.closeItem()
 		e.release(phaseCommentary)
 		e.item++
-		item := responsesSearchItem(ev.Text, ev.Hits)
+		item := responsesSearchItem(ev.ID, ev.Text, ev.Hits)
 		e.send("response.output_item.added", map[string]any{"output_index": e.item, "item": item})
 		e.send("response.web_search_call.completed", map[string]any{"output_index": e.item, "item_id": item["id"]})
 		e.send("response.output_item.done", map[string]any{"output_index": e.item, "item": item})
@@ -2585,9 +2588,16 @@ func (e *responsesEncoder) finish() {
 	e.send(typ, map[string]any{"response": e.response(status, extra)})
 }
 
+// serverSearchID marks a Messages upstream's own search, including when a
+// Responses client or previous_response_id sends the item back.
+const serverSearchID = "ws_server_"
+
 // responsesSearchItem keeps a completed search in both Responses reply forms.
 // Keep query for older clients and queries for clients using the current API.
-func responsesSearchItem(query string, hits []Hit) map[string]any {
+func responsesSearchItem(id, query string, hits []Hit) map[string]any {
+	if id == "" {
+		id = "ws_" + newID()
+	}
 	sources := make([]map[string]any, 0, len(hits))
 	for _, h := range hits {
 		if h.URL != "" {
@@ -2595,7 +2605,7 @@ func responsesSearchItem(query string, hits []Hit) map[string]any {
 		}
 	}
 	return map[string]any{
-		"id": "ws_" + newID(), "type": "web_search_call", "status": "completed",
+		"id": id, "type": "web_search_call", "status": "completed",
 		"action": map[string]any{"type": "search", "query": query, "queries": []string{query}, "sources": sources},
 	}
 }
@@ -2648,7 +2658,7 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 			item["id"] = itemPrefix(item) + newID()
 			output = append(output, item)
 		case Search:
-			output = append(output, responsesSearchItem(p.Text, p.Hits))
+			output = append(output, responsesSearchItem(p.ID, p.Text, p.Hits))
 		}
 	}
 	id := res.ID

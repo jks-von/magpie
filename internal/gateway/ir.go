@@ -342,6 +342,9 @@ type Request struct {
 	ThinkOff  bool
 	Parallel  *bool // parallel tool calls allowed
 	WebSearch bool  // the client offered its provider's own web search
+	// responsesSearch reports a Messages upstream's own completed searches
+	// as output items. Other clients and internal requests leave them out.
+	responsesSearch bool
 	// GoogleTools are Gemini's own tools other than googleSearch (which
 	// is WebSearch) that the client offered, each one tool object as
 	// Google spells it — {"urlContext":{}}, {"codeExecution":{}},
@@ -971,7 +974,7 @@ func (c *collector) add(ev Event) {
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
 	case KSearch:
 		c.closeTool()
-		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
+		c.res.Parts = append(c.res.Parts, Part{Kind: Search, ID: ev.ID, Text: ev.Text, Hits: ev.Hits})
 	case KImage:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Image, MediaType: ev.Name, Data: ev.Text})

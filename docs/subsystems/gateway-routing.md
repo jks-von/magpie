@@ -2679,6 +2679,12 @@ search is decoded for translation, its `KSearch` event and collected
 The action says `search`, carries both `query` (older clients) and `queries`,
 and lists the nonempty source URLs in `action.sources`. An actual search
 with no sources has an empty list; a text answer alone creates no search.
+A Messages upstream can also search for itself (#8695): the decoder pairs
+its `server_tool_use` named `web_search` with the `web_search_tool_result`
+whose `tool_use_id` matches. The call supplies the query and the result
+supplies the pages; neither an unfinished call nor a failed result is a
+completed search. This reports work already done, not a tool for the client
+to run.
 
 The stream adds and completes each search item, emits
 `response.web_search_call.completed`, and keeps the same item in the final
@@ -2688,9 +2694,10 @@ reasoning and client tool calls. They carry sources, not invented
 `url_citation` annotations: the shared search result has no citation offsets
 in the model's answer. Native Responses passthrough is unchanged. A client
 sends the item back in its next input (Codex replays its output).
-`parseResponses` leaves it out, as before, unless Claude's signed thinking
-is in the same assistant run: then the search was magpie's own round for a
-Claude reply, which Claude wrote as two messages (thinking and magpie's
+`parseResponses` does not turn a Messages upstream's own search into a
+client tool round. For magpie's own search, it leaves the item out unless
+Claude's signed thinking is in the same assistant run: Claude wrote that
+round as two messages (thinking and magpie's
 `web_search` call; then, after the result, more thinking and the answer).
 `searchRoundsBack` splits the run there into the call and a result naming
 the query and the pages found (what the search said was not kept), so the

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -144,6 +145,121 @@ func TestResponsesSearchDecodedResults(t *testing.T) {
 			action := output[0].(map[string]any)["action"].(map[string]any)
 			if action["query"] != "nerdctl CDI" || !reflect.DeepEqual(action["sources"], []any{map[string]any{"type": "url", "url": "https://github.com/containerd/nerdctl/releases"}}) {
 				t.Fatalf("decoded search lost query or sources: %v", action)
+			}
+		})
+	}
+}
+
+// The provider finishes two searches in reverse order. A successful search
+// with no pages still ran; a failed one and an unpaired result did not.
+var anthropicSearchReply = sse(
+	`data: {"type":"message_start","message":{"id":"native","model":"claude-sonnet-4-5","role":"assistant","content":[],"usage":{"input_tokens":24}}}`,
+	`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Look it up.","signature":"EqA-native-search"}}`,
+	`data: {"type":"content_block_stop","index":0}`,
+	`data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_a","name":"web_search","input":{}}}`,
+	`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"release "}}`,
+	`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"notes\"}"}}`,
+	`data: {"type":"content_block_stop","index":1}`,
+	`data: {"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv_b","name":"web_search","input":{"query":"no matches"}}}`,
+	`data: {"type":"content_block_stop","index":2}`,
+	`data: {"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_b","content":[]}}`,
+	`data: {"type":"content_block_stop","index":3}`,
+	`data: {"type":"content_block_start","index":4,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_a","content":[{"type":"web_search_result","title":"Release log","url":"https://example.org/releases","encrypted_content":"PRIVATE_PAGE_BLOB"}]}}`,
+	`data: {"type":"content_block_stop","index":4}`,
+	`data: {"type":"content_block_start","index":5,"content_block":{"type":"server_tool_use","id":"srv_c","name":"web_search","input":{"query":"failed search"}}}`,
+	`data: {"type":"content_block_stop","index":5}`,
+	`data: {"type":"content_block_start","index":6,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_c","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}}`,
+	`data: {"type":"content_block_stop","index":6}`,
+	`data: {"type":"content_block_start","index":7,"content_block":{"type":"web_search_tool_result","tool_use_id":"unknown","content":[]}}`,
+	`data: {"type":"content_block_stop","index":7}`,
+	`data: {"type":"content_block_start","index":8,"content_block":{"type":"text","text":"Found the release."}}`,
+	`data: {"type":"content_block_stop","index":8}`,
+	`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}`,
+	`data: {"type":"message_stop"}`,
+)
+
+func TestAnthropicSearchDecodedForResponsesOnly(t *testing.T) {
+	r, err := parseResponses([]byte(`{"input":"Search for the release"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := newPrevUp(t, func(int, []byte) (int, string, string) {
+		return 200, "text/event-stream", anthropicSearchReply
+	})
+	p := provider.Provider{ID: "native", Name: "Native", Key: "k", Anthropic: up.srv.URL, Searches: true}
+	for _, tc := range []struct {
+		name string
+		req  *Request
+		want []Hit
+	}{
+		{"Responses", r, []Hit{{Title: "Release log", URL: "https://example.org/releases"}}},
+		{"other client", &Request{WebSearch: true, Messages: r.Messages}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, code, msg := New().askTranslated(p, provider.Anthropic, "claude-sonnet-4-5", http.Header{}, http.Header{})(t.Context(), tc.req)
+			if in == nil {
+				t.Fatalf("translation: %d %s", code, msg)
+			}
+			var hits []Hit
+			for ev := range in {
+				switch ev.Kind {
+				case KToolStart, KToolArgs, KError:
+					t.Errorf("unexpected event: %+v", ev)
+				case KSearch:
+					if tc.want == nil {
+						t.Errorf("native search reported outside Responses: %+v", ev)
+					}
+					hits = append(hits, ev.Hits...)
+				}
+			}
+			if !reflect.DeepEqual(hits, tc.want) {
+				t.Fatalf("decoded hits = %+v, want %+v", hits, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnthropicSearchOnResponses(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "JSON", true: "SSE"}[stream], func(t *testing.T) {
+			up := newPrevUp(t, func(int, []byte) (int, string, string) {
+				return 200, "text/event-stream", anthropicSearchReply
+			})
+			s := prevSandbox(t, provider.Provider{ID: "native", Name: "Native", Key: "k", Models: []string{"claude-sonnet-4-5"}, Anthropic: up.srv.URL, Searches: true})
+			const model = `"model":"native/claude-sonnet-4-5"`
+			rec := askResponses(t, s, "", fmt.Sprintf(`{%s,"tools":[{"type":"web_search"}],"stream":%t,"input":"Search for the release"}`, model, stream))
+			if rec.Code != 200 || strings.Contains(rec.Body.String(), "PRIVATE_PAGE_BLOB") {
+				t.Fatalf("first turn: %d %s", rec.Code, rec.Body)
+			}
+			items := replyItems(t, rec.Body.Bytes(), stream)
+			var kinds []string
+			for _, it := range items {
+				kinds = append(kinds, it["type"].(string))
+			}
+			if strings.Join(kinds, ",") != "reasoning,web_search_call,web_search_call,message" {
+				t.Fatalf("output items = %v; want both completed server searches, no client call", kinds)
+			}
+			for i, query := range []string{"no matches", "release notes"} {
+				it := items[i+1]
+				a := it["action"].(map[string]any)
+				sources := []any{}
+				if i == 1 {
+					sources = append(sources, map[string]any{"type": "url", "url": "https://example.org/releases"})
+				}
+				if it["status"] != "completed" || a["type"] != "search" || a["query"] != query || !reflect.DeepEqual(a["sources"], sources) {
+					t.Fatalf("search for %q: %v", query, it)
+				}
+			}
+			id, _, ok := prevReply(rec.Header().Get("Content-Type"), rec.Body.Bytes())
+			if !ok || id == "" {
+				t.Fatal("no completed response to continue")
+			}
+			// Signed thinking beside a magpie-run search normally restores a
+			// client tool call. This search was the provider's, not magpie's.
+			rec = askResponses(t, s, "", fmt.Sprintf(`{%s,"previous_response_id":%q,"input":"Thanks"}`, model, id))
+			sent, _ := json.Marshal(up.last()["messages"])
+			if rec.Code != 200 || !strings.Contains(string(sent), "EqA-native-search") || !strings.Contains(string(sent), "Found the release.") || strings.Contains(string(sent), `"tool_use"`) || strings.Contains(string(sent), `"tool_result"`) {
+				t.Fatalf("stored turn replay: %d, sent %s", rec.Code, sent)
 			}
 		})
 	}

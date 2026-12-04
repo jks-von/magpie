@@ -1410,15 +1410,68 @@ func resultSaid(b aBlock) []aBlock {
 	return []aBlock{{Type: "text", Text: "Tool result received."}}
 }
 
-// anthropicDecoder leaves out the blocks of Anthropic's own server tools —
-// a web search it ran — whose input is no call of the client's. A
-// tool_use block whose start carries its whole input, as a relay in front
+// anthropicDecoder keeps Anthropic's server tools apart from client calls.
+// A tool_use block whose start carries its whole input, as a relay in front
 // of another vendor's model may send it with no input_json_delta after
 // (蓝猫 on Discord), keeps that input; Anthropic's own start has an empty
 // one, its deltas after.
 type anthropicDecoder struct {
 	server map[int]bool
 	whole  map[int]bool // the tool_use blocks whose start carried their input
+	// For a Responses client, gather a search's input by block index and
+	// match its result by tool_use_id, not by the order the searches ran.
+	searches map[int]*serverSearch
+	queries  map[string]string
+}
+
+type serverSearch struct {
+	id, query string
+	input     strings.Builder
+}
+
+func newAnthropicDecoder(searches bool) *anthropicDecoder {
+	d := &anthropicDecoder{server: map[int]bool{}, whole: map[int]bool{}}
+	if searches {
+		d.searches = map[int]*serverSearch{}
+		d.queries = map[string]string{}
+	}
+	return d
+}
+
+func searchQuery(input []byte) string {
+	var in struct {
+		Query string `json:"query"`
+	}
+	if json.Unmarshal(input, &in) != nil || strings.TrimSpace(in.Query) == "" {
+		return ""
+	}
+	return in.Query
+}
+
+// searchResult tells a completed native search once. An empty list is a
+// success; a result error is an object, not a list. The sealed page data
+// belongs to the upstream and has no place in the translated reply.
+func (d *anthropicDecoder) searchResult(id string, content json.RawMessage, emit func(Event)) {
+	query := d.queries[id]
+	delete(d.queries, id)
+	if query == "" {
+		return
+	}
+	var pages []struct {
+		Type  string `json:"type"`
+		URL   string `json:"url"`
+		Title string `json:"title"`
+	}
+	if json.Unmarshal(content, &pages) != nil || pages == nil {
+		return
+	}
+	var hits []Hit
+	for _, p := range pages {
+		if p.Type == "web_search_result" && p.URL != "" {
+			hits = append(hits, Hit{Title: p.Title, URL: p.URL})
+		}
+	}
+	emit(Event{Kind: KSearch, ID: serverSearchID + newID(), Text: query, Hits: hits})
 }
 
 func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
@@ -1426,19 +1479,34 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 		Type         string `json:"type"`
 		Index        int    `json:"index"`
 		ContentBlock struct {
-			Type  string          `json:"type"`
-			Input json.RawMessage `json:"input"`
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			ToolUseID string          `json:"tool_use_id"`
+			Input     json.RawMessage `json:"input"`
+			Content   json.RawMessage `json:"content"`
 		} `json:"content_block"`
 		Delta struct {
-			Type string `json:"type"`
+			Type        string `json:"type"`
+			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
-	if decodeJSON([]byte(data), &ev) == nil {
+	if decodeJSONView([]byte(data), &ev) == nil {
 		switch ev.Type {
 		case "content_block_start":
-			d.server[ev.Index] = ev.ContentBlock.Type == "server_tool_use"
+			b := ev.ContentBlock
+			d.server[ev.Index] = b.Type == "server_tool_use"
 			d.whole[ev.Index] = false
-			if ev.ContentBlock.Type == "tool_use" && fullInput(ev.ContentBlock.Input) {
+			if d.searches != nil {
+				switch {
+				case d.server[ev.Index] && b.Name == "web_search" && b.ID != "":
+					d.searches[ev.Index] = &serverSearch{id: b.ID, query: searchQuery(b.Input)}
+				case b.Type == "web_search_tool_result":
+					d.searchResult(b.ToolUseID, b.Content, emit)
+					return nil
+				}
+			}
+			if b.Type == "tool_use" && fullInput(b.Input) {
 				if err := decodeAnthropic(data, emit); err != nil {
 					return err
 				}
@@ -1448,6 +1516,17 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 			}
 		case "content_block_delta", "content_block_stop":
 			if d.server[ev.Index] {
+				if s := d.searches[ev.Index]; s != nil {
+					if ev.Type == "content_block_stop" {
+						if s.query == "" {
+							s.query = searchQuery([]byte(s.input.String()))
+						}
+						d.queries[s.id] = s.query
+						delete(d.searches, ev.Index)
+					} else if ev.Delta.Type == "input_json_delta" && s.query == "" {
+						s.input.WriteString(ev.Delta.PartialJSON)
+					}
+				}
 				return nil
 			}
 			if d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
