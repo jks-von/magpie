@@ -924,6 +924,11 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
    and the room makes up the difference. */
 .lib-groups .lib-row > .who { flex-basis: 0; }
 .lib-groups .lib-row > .lib-agents { flex-shrink: 1; min-width: 0; }
+@media (max-width: 560px) {
+  /* Let the skill name shorten before the chips run back over Remove. */
+  .lib-groups .lib-skill.with-agents > .who { min-width: 0; }
+  .lib-groups .lib-skill > .lib-agents { min-width: min-content; }
+}
 .lib-groups .lib-row > .lib-agents > .lib-ag.all { order: -1; }
 .lib-groups .lib-row > .lib-agents::before {
   content: ""; flex: 0 1 auto; min-width: 0;
