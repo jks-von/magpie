@@ -213,7 +213,7 @@ func groupImportCmd(rest []string) error {
 		fmt.Println(muted.Render("  " + i))
 	}
 	if len(res.Missing) > 0 {
-		fmt.Println(amber.Render("!"), "left out, not in your magpie:", strings.Join(res.Missing, ", "))
+		fmt.Println(amber.Render("!"), "left out, unavailable here:", strings.Join(res.Missing, ", "))
 	}
 	if res.Rules > 0 {
 		fmt.Println(amber.Render("!"), res.Rules, "rules left out with them")

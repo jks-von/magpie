@@ -8180,7 +8180,7 @@ function routingPage(part) {
     };
     if (res) {
       parts.push(el("div", "rt-gimport-done", t(res.replaced ? "Replaced {name}" : "Added {name}", { name: res.name })));
-      if (res.missing?.length) parts.push(el("div", "rt-gimport-missing", t("Not in your magpie, left out: {models}", { models: res.missing.join(", ") })));
+      if (res.missing?.length) parts.push(el("div", "rt-gimport-missing", t("{label}: {value}", { label: t("Left out"), value: res.missing.join(", ") })));
       if (res.instead?.length) parts.push(el("div", "rt-gimport-note", t("The same model from your own provider: {models}", { models: res.instead.join(", ") })));
       if (res.rules) parts.push(el("div", "rt-gimport-note", t(res.rules === 1 ? "1 rule left out with them" : "{n} rules left out with them", { n: res.rules })));
       acts.append(button("Done", "", closeImport));
@@ -8221,11 +8221,11 @@ function routingPage(part) {
     for (const m of plan.members) list.append(planMember(m, at));
     out.push(list);
     if (plan.asks) out.push(...planClassifier(pv, at));
-    const lost = plan.members.filter((m) => !m.here).length;
+    const lost = plan.members.filter((m) => !m.here && !m.providerOff && !(m.shared in (at.use || {}))).length;
     if (plan.dropped) out.push(el("div", "rt-gimport-note", t(plan.dropped === 1 ? "1 rule left out with them" : "{n} rules left out with them", { n: plan.dropped })));
     const over = plan.replaces && groups.groups.find((g) => g.id === plan.replaces);
     if (over) out.push(el("div", "rt-gimport-note rt-gimport-over", t("{name} has the same id: its models, routing and rules are replaced by this group's; its accounts and folder rules stay", { name: over.name })));
-    if (plan.empty) out.push(el("div", "rt-gimport-missing", t("None of its models is in your magpie: add a provider that serves one first")));
+    if (plan.empty) out.push(emptyImportNote(lost === plan.members.length));
     else if (lost) out.push(el("div", "rt-gimport-note", t(lost === 1 ? "1 model left out: not in your magpie" : "{n} models left out: not in your magpie", { n: lost })));
     const acts = el("div", "acts");
     const go = el("button", "text primary rt-gimport-go", over ? t("Replace {name}", { name: over.name }) : t("Import"));
@@ -8286,13 +8286,23 @@ function routingPage(part) {
   // planMember: one member of the shared group, and what it is here: a
   // click picks another provider's same model, or leaves it out
   const planGroup = {}; // no group of the user's: a member as magpie names it
+  function emptyImportNote(allMissing) {
+    return el("div", "rt-gimport-missing", t(allMissing ? "None of its models is in your magpie: add a provider that serves one first" : "Can't import"));
+  }
+  const planOffLabel = () => t("{label}: {value}", { label: t("Provider"), value: t("switched off") });
+  function sharedMemberRow(m) {
+    const row = el("div", "rt-gimp-m" + (m.wait ? " wait" : !m.here ? " out" : m.providerOff ? " original-off" : ""));
+    row.append(el("i", "dot"), el("code", "from", m.shared));
+    if (m.providerOff) row.append(el("span", "note", planOffLabel()));
+    if (!m.wait) row.append(el("span", "to-arrow", "→"));
+    return row;
+  }
   function planMember(m, at) {
-    const row = el("div", "rt-gimp-m" + (m.here ? "" : " out"));
+    const row = sharedMemberRow(m);
     row.dataset.shared = m.shared;
-    row.append(el("i", "dot"), el("code", "from", m.shared), el("span", "to-arrow", "→"));
     const picks = [...new Set([m.here, ...(m.same || [])].filter(Boolean))];
     const wanted = at.use && m.shared in at.use;
-    const said = m.here ? memberLabel(planGroup, m.here) : t(wanted ? "Left out" : "Not in your magpie");
+    const said = m.here ? memberLabel(planGroup, m.here) : t(wanted || m.providerOff ? "Left out" : "Not in your magpie");
     if (!picks.length && !wanted) { row.append(el("span", "to none", said)); return row; }
     const b = el("button", "text rt-gimp-pick", "");
     b.type = "button";
@@ -8540,14 +8550,16 @@ function routingPage(part) {
     if (sim && Math.min(members.length, FLOW_SIM) < 2) return null;
     const route = GROUP_ROUTE_OPTS.find(([id]) => id === mode);
     const how = t(route ? route[1] : mode);
-    const hereOf = (s) => plan?.members?.find((m) => m.shared === s)?.here || "";
+    const planned = new Map((plan?.members || []).map((m) => [m.shared, m]));
+    const hereOf = (s) => planned.get(s)?.here || "";
     const nameOf = (s) => { const h = hereOf(s); return h ? memberParts(planGroup, h).mn : sharedModel(s); };
     const labelOf = (s) => { const h = hereOf(s); return h ? memberLabel(planGroup, h) : sharedModel(s); };
     // a model as a chip: its logo and name here, or the name it was
     // shared by, dashed, when this magpie has none
     const chipOf = (s, eff) => {
       const h = hereOf(s), mc = el("span", "rt-gf-mc" + (h ? "" : " none"));
-      mc.title = h ? memberLabel(planGroup, h) : `${sharedModel(s)} · ${t("Not in your magpie")}`;
+      mc.title = planned.get(s)?.providerOff ? `${s} (${planOffLabel()}) → ${h ? memberLabel(planGroup, h) : t("Left out")}`
+        : h ? memberLabel(planGroup, h) : `${sharedModel(s)} · ${t("Not in your magpie")}`;
       mc.append(h ? memberIcon(h) : icon("generic"), el("span", "mn", h ? memberParts(planGroup, h).mn : sharedModel(s)));
       if (eff) mc.append(el("span", "rt-gf-ef", eff));
       return mc;
@@ -8580,7 +8592,7 @@ function routingPage(part) {
         const li = row(String(i + 1), el("b", "", said || t("Any other turn")), use.length ? chipOf(use[0], typeof r.useEffort === "string" ? r.useEffort : "") : null);
         li.append(el("small", "", ruleLine(r, labelOf)));
         Object.assign(li.dataset, { k: !said ? "always" : intent ? "intent" : "when" });
-        Object.assign(li, { turn: said || t("Any other turn"), m: use.length ? nameOf(use[0]) : "", miss: !!use.length && !hereOf(use[0]) });
+        Object.assign(li, { turn: said || t("Any other turn"), m: use.length ? nameOf(use[0]) : "", miss: !!use.length && !hereOf(use[0]), off: planned.get(use[0])?.providerOff && !hereOf(use[0]) });
         rows.push(li);
       });
       if (!rows.some((x) => x.dataset.k === "always")) {
@@ -8626,7 +8638,7 @@ function routingPage(part) {
       newTurn: (s) => t("A new turn: {s}", { s }),
       rule: (n) => t("Rule {n}", { n }),
       matched: (n, m) => t("Rule {n} matches, so {m} answers. The rest of the group waits behind it in case it fails.", { n, m }),
-      missing: (n, m) => t("Rule {n} matches, but {m} isn't in your magpie yet.", { n, m }),
+      missing: (n, r) => r.off ? `${t("Rule {n}", { n })} · ${r.m} (${planOffLabel()})` : t("Rule {n} matches, but {m} isn't in your magpie yet.", { n, m: r.m }),
       stay: (m) => t("The turn's tool round stays on {m}; the rules aren't checked again.", { m }),
       req: (k) => t("Request {k}", { k }),
       goes: (k, m) => t("Request {k} goes to {m}.", { k, m }),
@@ -8634,7 +8646,7 @@ function routingPage(part) {
       usedUpCap: (m) => t("{m} is used up, so the next request goes to the next model.", { m }),
     };
     const said = sim ? [say.intro, ...rows.flatMap((r) => [say.goes(999, r.m), say.limitedCap(r.m), say.usedUpCap(r.m)])]
-      : [say.intro, say.rest, ...rows.flatMap((r, i) => [say.newTurn(r.turn), say.matched(i + 1, r.m), say.missing(i + 1, r.m), say.stay(r.m)])];
+      : [say.intro, say.rest, ...rows.flatMap((r, i) => [say.newTurn(r.turn), say.matched(i + 1, r.m), say.missing(i + 1, r), say.stay(r.m)])];
     const cls = !sim && typeof g.classifier === "string" && !!g.classifier && rules.some((r) => typeof r.intent === "string" && r.intent);
     const stays = g.affinity !== "off";
 
@@ -8756,7 +8768,7 @@ function routingPage(part) {
         for (let j = 0; j < i && !still(); j++) { rows[j].classList.add("scan"); await wait(110); rows[j].classList.remove("scan"); }
         pill.textContent = k === "rest" ? r.m : say.rule(n);
         tag(r, k === "rest" ? r.m : "✓ " + say.rule(n));
-        show(k === "rest" ? say.rest : r.miss ? say.missing(n, r.m) : say.matched(n, r.m));
+        show(k === "rest" ? say.rest : r.miss ? say.missing(n, r) : say.matched(n, r.m));
       });
       if (k !== "rest" && stays) {
         await wait(1100);
@@ -8909,9 +8921,8 @@ function routingPage(part) {
     // stage, which shows them, folded
     const list = el("div", "rt-gimp-list rt-gal-models");
     for (const m of plan ? plan.members : (c.members || []).map((shared) => ({ shared, wait: true }))) {
-      const row = el("div", "rt-gimp-m" + (m.wait ? " wait" : m.here ? "" : " out"));
-      row.append(el("i", "dot"), el("code", "from", m.shared));
-      if (!m.wait) row.append(el("span", "to-arrow", "→"), el("span", "to" + (m.here ? "" : " none"), m.here ? memberLabel(planGroup, m.here) : t("Not in your magpie")));
+      const row = sharedMemberRow(m);
+      if (!m.wait) row.append(el("span", "to" + (m.here ? "" : " none"), m.here ? memberLabel(planGroup, m.here) : t(m.providerOff ? "Left out" : "Not in your magpie")));
       list.append(row);
     }
     if (flow) {
@@ -8940,7 +8951,7 @@ function routingPage(part) {
       acts.append(page);
     }
     card.append(acts);
-    if (plan?.empty) card.append(el("div", "rt-gimport-missing", t("None of its models is in your magpie: add a provider that serves one first")));
+    if (plan?.empty) card.append(emptyImportNote(!plan.members.some((m) => m.providerOff)));
     return [top, card];
   }
   // Escape on an open group goes back to the list, and on the list to

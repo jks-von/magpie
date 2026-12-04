@@ -55,7 +55,17 @@ const KEYS = ["Share…", "Shared…", "Share {name}", "{name} is shared", "Titl
 const SHARED = '{"magpie":"routing-group","version":1,"group":{"name":"One","members":["a/x","a/m"]}}';
 const CARD = { id: "g9", url: "https://usemagpie.ai/g/g9", title: "Cheap first", description: "deepseek, then x", author: "ann", version: 1, members: ["deepseek/deepseek-v4", "a/x"], routing: "order", rules: 2, uses: 3, likes: 2, here: 1, updated: Date.now() - 2 * 86400e3 };
 // a card with less to say beside it: its foot level with CARD's all the same
-const BARE = { id: "g8", url: "https://usemagpie.ai/g/g8", title: "Bare", version: 1, members: ["a/x"], likes: 0, here: 1 };
+const BARE = { id: "g8", url: "https://usemagpie.ai/g/g8", title: "Bare", version: 1, members: ["off/x", "off/y", "custom/z"], likes: 0, here: 1 };
+
+// The original provider is off for both x and y. Only x has active equivalents.
+function offPlan(use) {
+  const members = [
+    { shared: "off/x", providerOff: true, here: use?.["off/x"] ?? "a/x", same: ["a/x", "b/x"] },
+    { shared: "off/y", providerOff: true, here: "" },
+    { shared: "custom/z", here: "" },
+  ];
+  return { name: BARE.title, members, empty: !members.some((m) => m.here) };
+}
 
 // plan is the preview of a shared group here: a/x is here, with b/x the
 // same model; custom/y isn't; a pick in use goes with it
@@ -113,10 +123,11 @@ function serve(lang, posts) {
           const source = b.source || String(b.text || "").match(/usemagpie\.ai\/g\/(\w+)/)?.[1];
           if (source === "gone") return json({ error: "gone", code: "group_gone", said: "This group is no longer shared: its author stopped sharing it, or it was taken down" }, 404);
           if (!source && !String(b.text).includes("routing-group")) return json({ error: "not shared", code: "share", share: "not_shared", format: "0", models: "" }, 400);
+          if (act === "preview" && source === BARE.id) return json({ source: BARE, plan: offPlan(b.use), shared: { group: { name: BARE.title, members: BARE.members } } });
           const src = source ? { ...CARD, id: source, url: "https://usemagpie.ai/g/" + source } : null;
           if (act === "preview") return json({ text: b.text || "", source: src, plan: plan(b.use), into: b.into || "" });
           list = [...list, group("one-2", "One 2", ["b/x"])];
-          return json({ ...groups(), imported: { id: "one-2", name: "One 2", missing: ["custom/y"], instead: [], rules: 1 } });
+          return json({ ...groups(), imported: { id: "one-2", name: "One 2", missing: source === BARE.id ? ["off/y", "custom/z"] : ["custom/y"], instead: [], rules: 1 } });
         }
       }
     }
@@ -175,6 +186,8 @@ async function open(t, engine, lang, at, width = 420) {
   };
   return { page, errors, posts, say, status, scrolled, snap };
 }
+
+const dotColor = (row) => row.locator(".dot").evaluate((d) => getComputedStyle(d).backgroundColor);
 
 async function within(loc, what) {
   const b = await loc.boundingBox();
@@ -294,12 +307,71 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator(".rt-gimport-done").waitFor();
       assert.deepEqual(posts.splice(0), [["import", { use: { "a/x": "b/x" }, text: "```\n" + SHARED + "\n```" }]]);
       assert.equal(await page.locator(".rt-gimport-done").textContent(), await say("Added {name}", { name: "One 2" }));
-      assert.equal(await page.locator(".rt-gimport-missing").textContent(), await say("Not in your magpie, left out: {models}", { models: "custom/y" }));
+      assert.equal(await page.locator(".rt-gimport-missing").textContent(), await say("{label}: {value}", { label: await say("Left out"), value: "custom/y" }));
       await page.locator(".rt-gimport").getByRole("button", { name: await say("Done"), exact: true }).click();
       assert.equal(await page.locator(".rt-gimport").count(), 0, "Done left the box");
       assert((await page.locator(".rt-groups > .rt-group").evaluateAll((rs) => rs.map((r) => r.dataset.id))).includes("one-2"));
 
       assert.equal(await scrolled(), before, "a click moved the page");
+      assert.deepEqual(errors, []);
+    });
+
+    test(`${engine} ${lang}: preview distinguishes switched-off originals from missing models and keeps their picks`, async (t) => {
+      const { page, say, posts, errors } = await open(t, engine, lang, "&shared=g8");
+      const box = page.locator(".rt-gimport"), rows = box.locator(".rt-gimp-m");
+      const replaced = rows.filter({ hasText: "off/x" }), unavailable = rows.filter({ hasText: "off/y" });
+      const off = await say("switched off"), missing = await say("Not in your magpie");
+      assert((await replaced.innerText()).includes(off), "the original is off even when an equivalent is selected");
+      assert((await unavailable.innerText()).includes(off), "the off model with no equivalent is not missing");
+      assert(!(await unavailable.innerText()).includes(missing));
+      assert.equal(await unavailable.getByRole("button").count(), 0);
+      const absent = rows.filter({ hasText: "custom/z" });
+      assert.equal(await absent.locator(".to").innerText(), missing);
+      assert.equal(await dotColor(replaced), await dotColor(absent), "the off original has an available dot");
+      assert((await box.locator(".rt-gimport-note").allTextContents()).includes(await say("1 model left out: not in your magpie")));
+      const pick = replaced.getByRole("button"), go = box.locator(".rt-gimport-go");
+      assert.equal(await pick.innerText(), "A · x");
+      await pick.click();
+      const choices = page.getByRole("menuitem"), leave = await say("Leave out");
+      assert.deepEqual(await choices.allInnerTexts(), ["A · x", "B · x", leave]);
+      await page.getByRole("menuitem", { name: leave, exact: true }).click();
+      await replaced.getByRole("button", { name: await say("Left out"), exact: true }).waitFor();
+      assert((await replaced.innerText()).includes(off), "leaving out the model lost the original's state");
+      assert(await go.isDisabled());
+      assert(!(await box.innerText()).includes(await say("None of its models is in your magpie: add a provider that serves one first")));
+      await pick.click();
+      await page.getByRole("menuitem", { name: "B · x", exact: true }).click();
+      await replaced.getByRole("button", { name: "B · x", exact: true }).waitFor();
+      assert(await go.isEnabled());
+      assert((await replaced.innerText()).includes(off));
+      await go.click();
+      await box.locator(".rt-gimport-done").waitFor();
+      assert.deepEqual(posts.at(-1), ["import", { source: "g8", use: { "off/x": "b/x" } }]);
+      const dropped = await box.locator(".rt-gimport-missing").innerText();
+      assert(dropped.includes(await say("Left out")) && dropped.includes("off/y, custom/z"));
+      assert.notEqual(dropped, await say("Not in your magpie, left out: {models}", { models: "off/y, custom/z" }));
+      assert.deepEqual(errors, []);
+    });
+
+    test(`${engine} ${lang}: the gallery names the switched-off original even when another provider serves it`, async (t) => {
+      const { page, say, errors } = await open(t, engine, lang);
+      await page.locator(".rt-togallery").click();
+      await page.locator('.rt-gal-card[data-id="g8"]').click();
+      const detail = page.locator(".rt-gal-detail"), off = await say("switched off");
+      await detail.getByRole("button", { name: await say("Models"), exact: true }).click();
+      const rows = detail.locator(".rt-gal-models .rt-gimp-m");
+      const replaced = rows.filter({ hasText: "off/x" }), unavailable = rows.filter({ hasText: "off/y" });
+      const absent = rows.filter({ hasText: "custom/z" }), missing = await say("Not in your magpie");
+      assert((await replaced.innerText()).includes(off), "the gallery hides the original's off state behind its replacement");
+      assert.equal(await replaced.locator(".to").innerText(), "A · x");
+      assert.equal(await dotColor(replaced), await dotColor(absent));
+      assert((await unavailable.innerText()).includes(off));
+      assert(!(await unavailable.innerText()).includes(missing));
+      assert.equal(await absent.locator(".to").innerText(), missing);
+      const chips = detail.locator(".rt-gf-mc");
+      assert((await chips.nth(0).getAttribute("title")).includes(off));
+      assert((await chips.nth(1).getAttribute("title")).includes(off));
+      assert((await chips.nth(2).getAttribute("title")).includes(missing));
       assert.deepEqual(errors, []);
     });
 

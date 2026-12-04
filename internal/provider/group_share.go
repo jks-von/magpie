@@ -167,7 +167,8 @@ func ReadShared(text string) (SharedGroup, error) {
 // user's, named as it was shared and numbered past a name or id in use,
 // so it never replaces a group there is. It is listed last. A member this
 // magpie has no provider of is the same model under one it has, where it
-// serves it (Instead), else left out (Missing), and with it the rules that
+// serves it (Instead), else left out (Missing). The same holds for a
+// provider switched off. Left out with a missing member are the rules that
 // send to it and its place among the fast and off members. Nothing is
 // added when none of its members is left.
 func ImportGroup(text string) (Imported, error) { return importGroup(text, false) }
@@ -241,6 +242,8 @@ type PlanMember struct {
 	Shared string   `json:"shared"`
 	Here   string   `json:"here,omitempty"`
 	Same   []string `json:"same,omitempty"`
+	// ProviderOff refers to Shared's provider, not the one picked for Here.
+	ProviderOff bool `json:"providerOff,omitempty"`
 }
 
 // PlanImport is ImportShared's ImportPlan, saving nothing.
@@ -264,7 +267,8 @@ func PlanImport(s SharedGroup, use map[string]string, over bool) ImportPlan {
 	members, _ := ownMembers(s.Group)
 	for _, m := range members {
 		m = strings.TrimSpace(m)
-		pm := PlanMember{Shared: m, Here: memberHere(entries, all, m)}
+		pm := PlanMember{Shared: m}
+		pm.Here, pm.ProviderOff = memberHere(entries, all, m)
 		if to, ok := use[m]; ok {
 			pm.Here = usedHere(entries, all, to)
 		}
@@ -277,7 +281,8 @@ func PlanImport(s SharedGroup, use map[string]string, over bool) ImportPlan {
 // usedHere is to, a member the user picked for a shared one, when this
 // magpie has it; "" when it hasn't, or the user left the member out.
 func usedHere(entries []Entry, all []Group, to string) string {
-	if to = strings.TrimSpace(to); to == "" || memberHere(entries, all, to) != to {
+	to = strings.TrimSpace(to)
+	if here, _ := memberHere(entries, all, to); here != to {
 		return ""
 	}
 	return to
@@ -337,7 +342,7 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		if to, ok := here[m]; ok {
 			return to
 		}
-		to := memberHere(entries, all, m)
+		to, _ := memberHere(entries, all, m)
 		if u, ok := use[m]; ok {
 			to = usedHere(entries, all, u)
 		}
@@ -439,7 +444,7 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 			if _, named := here[strings.TrimSpace(u)]; !named && !IsPattern(u) {
 				// a rule may send to a model a pattern matches: one this
 				// magpie has, or none
-				use = memberHere(entries, all, u)
+				use, _ = memberHere(entries, all, u)
 			}
 			if !slices.Contains(in, use) {
 				return ""
@@ -501,7 +506,10 @@ func MembersHere(members []string) int {
 	entries, all := providerEntries(), Groups()
 	n := 0
 	for _, m := range members {
-		if !IsPattern(m) && memberHere(entries, all, m) != "" {
+		if IsPattern(m) {
+			continue
+		}
+		if here, _ := memberHere(entries, all, m); here != "" {
 			n++
 		}
 	}
@@ -509,33 +517,36 @@ func MembersHere(members []string) int {
 }
 
 // memberHere is what member m of a shared group is in this magpie: m
-// itself when it has the provider (or the group), else the same model
-// (AutoGroupOf) under the first provider here that serves it, in the
-// Providers order; "" when none does. A member's own effort goes with it.
-func memberHere(entries []Entry, all []Group, m string) string {
+// itself when it has the provider and it isn't switched off (or it has the
+// group), else the same model (AutoGroupOf) under the first provider here
+// that serves it, in Providers order; "" when none does. A member's own
+// effort goes with it. providerOff says the shared provider is switched off.
+func memberHere(entries []Entry, all []Group, m string) (here string, providerOff bool) {
 	m = CanonicalRef(strings.TrimPrefix(strings.TrimSpace(m), "magpie/"))
 	m, _ = MemberAccount(m) // another magpie's account, never this one's
 	model, effort := memberEffortIn(entries, m)
 	if gid, ok := strings.CutPrefix(model, GroupPrefix); ok {
 		if slices.ContainsFunc(all, func(g Group) bool { return g.ID == gid && !g.Hidden }) {
-			return m
+			return m, false
 		}
-		return ""
+		return "", false
 	}
 	pid, id, ok := strings.Cut(model, "/")
 	if !ok {
-		return ""
+		return "", false
 	}
-	if _, err := Find(pid); err == nil || isModel(entries, model) {
-		return m
+	p := lookIn(sharedAll(), pid)
+	providerOff = p != nil && p.Off
+	if !providerOff && (p != nil || isModel(entries, model)) {
+		return m, false
 	}
 	same := AutoGroupOf(pid, id)
 	for _, e := range entries {
 		if e.Group == "" && AutoGroupOf(e.Provider.ID, e.Model) == same {
-			return WithMemberEffort(e.ID, effort)
+			return WithMemberEffort(e.ID, effort), providerOff
 		}
 	}
-	return ""
+	return "", providerOff
 }
 
 // pickClassifier is the classifier magpie picks for an imported group

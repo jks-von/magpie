@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,71 @@ func TestSharedGroupMissingMembers(t *testing.T) {
 	}
 	if len(Groups()) != n {
 		t.Fatal("a group was added with none of its models")
+	}
+}
+
+// The import preview describes the shared provider even after a replacement is
+// picked. The saved group must use the previewed destination, never an off one.
+func TestSharedGroupProviderOff(t *testing.T) {
+	shareHome(t,
+		Provider{ID: "offp", Name: "Off", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"x", "only"}, Off: true},
+		Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"x"}, Unlisted: true},
+		Provider{ID: "other", Name: "Other", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"x"}},
+	)
+	same := []string{"relay/x:high", "other/x:high"}
+	for _, tc := range []struct {
+		name, member, here string
+		off                bool
+		same               []string
+		use                map[string]string
+	}{
+		{"same model on", "magpie/offp/x:high", "relay/x:high", true, same, nil},
+		{"only provider off", "offp/only", "", true, nil, nil},
+		{"enabled not listed", "relay/not-listed", "relay/not-listed", false, nil, nil},
+		{"user picks another", "offp/x:high", "other/x:high", true, same, map[string]string{"offp/x:high": "other/x:high"}},
+		{"user leaves out", "offp/x:high", "", true, same, map[string]string{"offp/x:high": ""}},
+		{"picked provider off", "other/x:high", "", false, same, map[string]string{"other/x:high": "offp/x:high"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := SharedGroup{Magpie: ShareMark, Version: ShareVersion, Group: Group{Name: "Shared", Members: []string{tc.member}}}
+			before := len(Groups())
+			plan := PlanImport(s, tc.use, false)
+			if len(plan.Members) != 1 {
+				t.Fatalf("preview members = %+v, want one", plan.Members)
+			}
+			m := plan.Members[0]
+			if m.Shared != tc.member || m.Here != tc.here || !slices.Equal(m.Same, tc.same) || plan.Empty != (tc.here == "") {
+				t.Errorf("preview %+v, empty %v; want %s → %q, choices %v", m, plan.Empty, tc.member, tc.here, tc.same)
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if flag, ok := fields["providerOff"]; ok != tc.off || ok && string(flag) != "true" {
+				t.Errorf("preview %s: providerOff should be present and true only for an off source (off = %v)", raw, tc.off)
+			}
+			res, err := ImportShared(s, tc.use, false)
+			if tc.here == "" {
+				var why *ShareError
+				if !errors.As(err, &why) || why.Why != "none_here" || !slices.Equal(res.Missing, []string{tc.member}) || len(Groups()) != before {
+					t.Errorf("import %+v, %v; want %s missing and no new group", res, err, tc.member)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sharedAt(t, res.ID).Members; !slices.Equal(got, []string{tc.here}) {
+				t.Errorf("imported members %v, want [%s]", got, tc.here)
+			}
+			if tc.here != tc.member && !slices.Equal(res.Instead, []string{tc.member + " → " + tc.here}) {
+				t.Errorf("imported Instead %v, want %s → %s", res.Instead, tc.member, tc.here)
+			}
+		})
 	}
 }
 
